@@ -21,20 +21,22 @@
 //                               No  -> STOPPED
 //
 //  Step 5  Acknowledgement      checkbox Yes -> Step 6 (+1 day)
-//                               GATE PASS NUMBER IS CREATED HERE (change G)
 //
 //  Step 6  Inventory Check      Yes -> Step 7 (+1 day)
 //                               No  -> Purchase Indent form (no submit)
-//                               Gate Pass No is displayed here (change G)
 //
 //  Step 7  Invoice & E-Way Bill item wise received qty + invoice attachment
+//                               GATE PASS NUMBER IS CREATED HERE, ONE PER PART
 //                               partial allowed -> Step 8 (+1 day)
 //
 //  Step 8  Dispatch             mode + dispatch form -> Step 9 (+1 hour)
+//                               every part gets its own gate pass number
 //
 //  Step 9  IMS Entry Outward    checkbox Yes -> Step 10 (actual + Pay Terms days)
+//                               every part gets its own gate pass number
 //
 //  Step 10 Reminder             checkbox Yes -> PROCESS COMPLETED
+//                               every part gets its own gate pass number
 // =============================================================================
 
 export const PURCHASE_INDENT_FORM_URL =
@@ -263,12 +265,14 @@ export function describeRouting(stepNum: number, status: string): string {
 }
 
 // -----------------------------------------------------------------------------
-// GATE PASS NUMBER  (change G — created when Step 5 is completed)
+// GATE PASS NUMBER  (created when a Step 7..10 PART is submitted)
 // -----------------------------------------------------------------------------
 // Format:  <B|M>-<MonthLetter><MonthNumber><YY><0000 sequence>
 // Example: Boisar, July 2026, 1st pass  ->  B-J7260001
 //          Mumbai, July 2026, 2nd pass  ->  M-J7260002
 // The sequence restarts for every location + month + year combination.
+// Every part of Steps 7, 8, 9 and 10 receives its own gate pass number from
+// the backend when that part is saved.
 // -----------------------------------------------------------------------------
 
 const MONTH_LETTERS = ['J', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'];
@@ -292,7 +296,7 @@ export function buildGatePassNo(location: string, sequence: number, when: Date =
   return `${gatePassSeriesKey(location, when)}${seq}`;
 }
 
-/** Reads the stored gate pass number of an entry (created at Step 5) */
+/** Reads the stored legacy gate pass number of an entry (older data only) */
 export function getGatePassNo(entry: Record<string, unknown>): string {
   const candidates = ['Gate_Pass_No', 'Step_5_Gate_Pass_No', 'Step_8_Dispatch_GatePassNo'];
   for (const key of candidates) {
@@ -300,6 +304,85 @@ export function getGatePassNo(entry: Record<string, unknown>): string {
     if (value) return value;
   }
   return '';
+}
+
+export interface EntryGatePass {
+  stepNumber: number;
+  partNumber: number;
+  gatePassNo: string;
+  label: string;
+}
+
+/**
+ * Every gate pass number recorded on the entry, one per part of Steps 7..10.
+ * Legacy entries (created before per-part numbering) fall back to the single
+ * entry-level gate pass so old rows still show something sensible.
+ */
+export function getEntryGatePasses(entry: Record<string, unknown>): EntryGatePass[] {
+  const passes: EntryGatePass[] = [];
+
+  for (let step = 7; step <= 10; step++) {
+    const raw = entry?.[`Step_${step}_Parts_JSON`];
+    let parts: Record<string, unknown>[] = [];
+    if (Array.isArray(raw)) {
+      parts = raw as Record<string, unknown>[];
+    } else {
+      try {
+        const parsed = JSON.parse(String(raw ?? ''));
+        if (Array.isArray(parsed)) parts = parsed as Record<string, unknown>[];
+      } catch {
+        parts = [];
+      }
+    }
+
+    parts.forEach((part, idx) => {
+      const gatePassNo = text(part?.gatePassNo);
+      if (!gatePassNo) return;
+      const partNumber = num(part?.partNumber) || idx + 1;
+      passes.push({
+        stepNumber: step,
+        partNumber,
+        gatePassNo,
+        label: `Step ${step} Part ${partNumber}`,
+      });
+    });
+  }
+
+  if (passes.length === 0) {
+    // Legacy Step 7 invoice batches stored before Parts_JSON existed
+    const legacyRaw = entry?.Step_7_Invoices_JSON;
+    let batches: Record<string, unknown>[] = [];
+    if (Array.isArray(legacyRaw)) {
+      batches = legacyRaw as Record<string, unknown>[];
+    } else {
+      try {
+        const parsed = JSON.parse(String(legacyRaw ?? ''));
+        if (Array.isArray(parsed)) batches = parsed as Record<string, unknown>[];
+      } catch {
+        batches = [];
+      }
+    }
+    batches.forEach((batch, idx) => {
+      const gatePassNo = text(batch?.gatePassNo);
+      if (!gatePassNo) return;
+      const partNumber = num(batch?.batch) || idx + 1;
+      passes.push({
+        stepNumber: 7,
+        partNumber,
+        gatePassNo,
+        label: `Step 7 Part ${partNumber}`,
+      });
+    });
+  }
+
+  if (passes.length === 0) {
+    const legacy = getGatePassNo(entry);
+    if (legacy) {
+      passes.push({ stepNumber: 7, partNumber: 1, gatePassNo: legacy, label: 'Gate Pass' });
+    }
+  }
+
+  return passes;
 }
 
 // -----------------------------------------------------------------------------
