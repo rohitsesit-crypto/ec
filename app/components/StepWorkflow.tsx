@@ -29,6 +29,7 @@
 
 import React, { useState, useMemo } from "react";
 import { formatDate, formatSheetDateOnly, formatStorageDate } from "../lib/utils";
+import { getEntryWriteKey } from "../lib/enquiryId";
 import { uploadToDrive } from "../lib/driveUpload";
 import {
   buildPartialPayload,
@@ -48,7 +49,6 @@ import {
   describeRouting,
   formatSubmittedOn,
   getDispatchDetails,
-  getGatePassNo,
   getPurchaseOrderDetails,
   resolveRouting,
 } from "../lib/workflow";
@@ -113,6 +113,7 @@ export default function StepWorkflow({ entry: rawEntry, stepNum: rawStepNum, onS
   const [attachment, setAttachment] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [uploadingFile, setUploadingFile] = useState(false);
+  const [submitError, setSubmitError] = useState("");
   const [remark, setRemark] = useState("");
   const [previewUrl, setPreviewUrl] = useState("");
 
@@ -134,7 +135,6 @@ export default function StepWorkflow({ entry: rawEntry, stepNum: rawStepNum, onS
 
   const plannedDate = entry[`Step_${stepNum}_Planned_Date`] as string | null;
   const requirements = useMemo(() => getRequirements(entry), [entry]);
-  const gatePassNo = useMemo(() => getGatePassNo(entry), [entry]);
   const poDetails = useMemo(() => getPurchaseOrderDetails(entry), [entry]);
   const dispatchDetails = useMemo(() => getDispatchDetails(entry), [entry]);
 
@@ -146,11 +146,31 @@ export default function StepWorkflow({ entry: rawEntry, stepNum: rawStepNum, onS
     () => (partial ? getStepPartSummary(entry, stepNum) : null),
     [entry, stepNum, partial]
   );
-  // Step 8 shows the Step 7 invoice attachments grouped item wise
+  // Step 8 shows only the Step 7 invoice attachments of the MATCHING part, so
+  // Step 7 Part 2 details are never mixed into Step 8 Part 1.
+  const nextPartNumber = summary?.nextPartNumber || 1;
   const itemAttachments = useMemo(
-    () => (stepNum === 8 ? getItemAttachmentGroups(entry, 7) : []),
-    [entry, stepNum]
+    () =>
+      stepNum === 8
+        ? getItemAttachmentGroups(entry, 7, nextPartNumber).filter((g) => g.files.length > 0)
+        : [],
+    [entry, stepNum, nextPartNumber]
   );
+  // Gate pass issued for the part being submitted (auto-generated on submit)
+  const latestPartGatePass = useMemo(() => {
+    if (!summary) return "";
+    for (let i = summary.parts.length - 1; i >= 0; i--) {
+      if (summary.parts[i].gatePassNo) return summary.parts[i].gatePassNo;
+    }
+    return "";
+  }, [summary]);
+  const latestDispatch = useMemo(() => {
+    if (!summary) return dispatchDetails;
+    for (let i = summary.parts.length - 1; i >= 0; i--) {
+      if (summary.parts[i].dispatch) return summary.parts[i].dispatch;
+    }
+    return dispatchDetails;
+  }, [summary, dispatchDetails]);
 
   // ---------------------------------------------------------------------------
   // CHANGE 4b — quantity is LOCKED for Step 8, Step 9 and Step 10.
@@ -199,19 +219,32 @@ export default function StepWorkflow({ entry: rawEntry, stepNum: rawStepNum, onS
   const willStop = !!status && routing.stop;
   const blockSubmit = stepNum === 6 && status === "No";
 
+  // The real Entry_ID from the "Entries" tab. Resolved once here so every
+  // write path (Drive folder, invoice log, dispatch payload) uses the same
+  // value the sheet holds instead of String(entry.Entry_ID || "unknown").
+  const sheetEntryId = getEntryWriteKey(entry);
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) setAttachment(file);
   };
 
   const handleSubmit = async () => {
+    // Without an id the backend cannot locate the row, so refuse to send an
+    // empty value and report it instead of failing inside Apps Script.
+    if (!sheetEntryId) {
+      setSubmitError(
+        "The Entry_ID cell for this entry is empty in the Entries tab, so the step cannot be saved. Ask the admin to fill that cell."
+      );
+      return;
+    }
     setSubmitting(true);
     try {
       let attachmentUrl = "";
       if (attachment) {
         setUploadingFile(true);
         try {
-          const uploadResult = await uploadToDrive(attachment, String(entry.Entry_ID || "unknown"));
+          const uploadResult = await uploadToDrive(attachment, sheetEntryId);
           if (uploadResult.success && uploadResult.url) attachmentUrl = uploadResult.url;
         } catch (err) {
           console.error("Upload error:", err);
@@ -272,7 +305,7 @@ export default function StepWorkflow({ entry: rawEntry, stepNum: rawStepNum, onS
           // ---------------------------------------------------------------
           data.step7InvoiceSheetName = STEP7_INVOICE_SHEET_NAME;
           data.step7InvoiceLog = {
-            Entry_ID: String(entry.Entry_ID || ""),
+            Entry_ID: sheetEntryId,
             Invoice_No: reference,
             Timestamp: formatInvoiceLogTimestamp(new Date()),
             Attachment_URL: attachmentUrl || "",
@@ -280,7 +313,8 @@ export default function StepWorkflow({ entry: rawEntry, stepNum: rawStepNum, onS
         }
       }
 
-      // Step 8 -> Dispatch form, gate pass number comes from Step 5
+      // Step 8 -> Dispatch form. The gate pass number is generated by the
+      // backend for THIS part when it is submitted.
       if (stepNum === 8) {
         data.dispatchData = {
           mode: dispatchMode,
@@ -288,7 +322,7 @@ export default function StepWorkflow({ entry: rawEntry, stepNum: rawStepNum, onS
           name: dispatchName,
           mobNo: dispatchMobNo,
           invoiceChallanNo: String(reference || "").trim(),
-          gatePassNo,
+          gatePassNo: "",
           lrNo,
           status: "Yes",
         };
@@ -697,36 +731,36 @@ export default function StepWorkflow({ entry: rawEntry, stepNum: rawStepNum, onS
             <Field label="Q.No." value={poDetails.qNo} />
             <Field label="Delivery Date" value={formatSheetDateOnly(poDetails.deliveryDate)} />
             <Field label="Pay Terms" value={`${poDetails.payTerms} days`} />
-            {!!gatePassNo && <Field label="Gate Pass No" value={gatePassNo} />}
+            {!!latestPartGatePass && <Field label="Latest Gate Pass No" value={latestPartGatePass} />}
           </div>
         </div>
       )}
 
-      {/* CHANGE G — gate pass number is shown during Step 6 submission */}
-      {stepNum === 6 && (
+      {/* Step 7 is where the gate pass number is generated (one per part) */}
+      {stepNum === 7 && (
         <div className="mb-4 p-3 rounded-lg" style={{ background: "rgba(124,58,237,0.06)", border: "1px solid rgba(124,58,237,0.2)" }}>
           <h4 className="text-[11px] font-bold mb-1" style={{ color: "#7c3aed" }}>Gate Pass Number</h4>
-          {gatePassNo ? (
-            <p className="text-sm font-bold font-mono" style={{ color: "#7c3aed" }}>{gatePassNo}</p>
+          {latestPartGatePass ? (
+            <p className="text-sm font-bold font-mono" style={{ color: "#7c3aed" }}>{latestPartGatePass}</p>
           ) : (
             <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-              Gate pass number is generated when Step 5 is completed.
+              A new gate pass number is generated for this part when the invoice is submitted.
             </p>
           )}
         </div>
       )}
 
-      {/* CHANGE E — dispatch details with gate pass number */}
-      {dispatchDetails && stepNum >= 8 && (
+      {/* Dispatch details: per-part for Steps 8..10, with that part's gate pass */}
+      {latestDispatch && stepNum >= 8 && (
         <div className="mb-4 p-3 rounded-lg" style={{ background: "rgba(5,150,105,0.05)", border: "1px solid rgba(5,150,105,0.18)" }}>
           <h4 className="text-[11px] font-bold mb-2" style={{ color: "var(--success)" }}>Dispatch Details</h4>
           <div className="grid grid-cols-2 gap-x-4 gap-y-1.5">
-            <Field label="Mode" value={dispatchDetails.mode} />
-            <Field label="Name" value={dispatchDetails.name} />
-            <Field label="Mob No" value={dispatchDetails.mobNo} />
-            <Field label="Invoice/Challan No" value={dispatchDetails.invoiceChallanNo} />
-            <Field label="Gate Pass No" value={dispatchDetails.gatePassNo} />
-            <Field label="LR No" value={dispatchDetails.lrNo} />
+            <Field label="Mode" value={latestDispatch.mode} />
+            <Field label="Name" value={latestDispatch.name} />
+            <Field label="Mob No" value={latestDispatch.mobNo} />
+            <Field label="Invoice/Challan No" value={latestDispatch.invoiceChallanNo} />
+            <Field label="Gate Pass No" value={latestDispatch.gatePassNo} />
+            <Field label="LR No" value={latestDispatch.lrNo} />
           </div>
         </div>
       )}
@@ -770,6 +804,9 @@ export default function StepWorkflow({ entry: rawEntry, stepNum: rawStepNum, onS
                   </div>
                   <div className="flex items-center flex-wrap gap-2 mt-0.5">
                     {part.submittedAt && <span className="text-[9px]" style={{ color: "var(--text-faint)" }}>{formatDate(part.submittedAt)}</span>}
+                    {part.gatePassNo && (
+                      <span className="text-[9px] font-bold font-mono" style={{ color: "#7c3aed" }}>GP {part.gatePassNo}</span>
+                    )}
                     {part.reference && <span className="text-[9px] font-bold" style={{ color: "var(--primary)" }}>Ref# {part.reference}</span>}
                     {part.submittedBy && <span className="text-[9px]" style={{ color: "var(--text-faint)" }}>{part.submittedBy}</span>}
                     {part.attachment && (
@@ -879,7 +916,8 @@ export default function StepWorkflow({ entry: rawEntry, stepNum: rawStepNum, onS
             {renderAttachment(true, "Upload Invoice Attachment")}
             <p className="text-[10px]" style={{ color: "var(--text-muted)" }}>
               Invoice number, quantity and attachment are also saved in the sheet tab
-              &quot;{STEP7_INVOICE_SHEET_NAME}&quot;. This quantity is then carried forward
+              &quot;{STEP7_INVOICE_SHEET_NAME}&quot;. A new gate pass number is generated for
+              every part submitted here. This quantity is then carried forward
               unchanged to Step 8, Step 9 and Step 10.
             </p>
           </>
@@ -972,14 +1010,12 @@ export default function StepWorkflow({ entry: rawEntry, stepNum: rawStepNum, onS
                   />
                   <div>
                     <label className="block text-[10px] font-semibold mb-1" style={{ color: "var(--text-muted)" }}>Get pass no (auto)</label>
-                    <input
-                      type="text"
-                      value={gatePassNo}
-                      readOnly
-                      placeholder="Generated at Step 5"
-                      className="w-full px-3 py-2 rounded-md text-xs outline-none font-mono font-bold"
-                      style={{ background: "var(--surface-3)", border: "1px solid var(--border)", color: "#3adeed" }}
-                    />
+                    <div
+                      className="w-full px-3 py-2 rounded-md text-[10px] font-semibold leading-snug"
+                      style={{ background: "var(--surface-3)", border: "1px dashed var(--border)", color: "#7c3aed" }}
+                    >
+                      A new gate pass number is generated for this part when you submit.
+                    </div>
                   </div>
                   <TextInput label="LR NO *" value={lrNo} onChange={setLrNo} />
                 </div>
@@ -1056,6 +1092,14 @@ export default function StepWorkflow({ entry: rawEntry, stepNum: rawStepNum, onS
       </div>
 
       {/* ACTIONS */}
+      {!!submitError && (
+        <div
+          className="mt-5 px-3.5 py-2.5 rounded-lg text-[11px] leading-relaxed"
+          style={{ background: "rgba(220,38,38,0.08)", color: "var(--danger)", border: "1px solid var(--danger)" }}
+        >
+          {submitError}
+        </div>
+      )}
       <div className="flex gap-3 mt-6">
         <button
           onClick={onCancel}
