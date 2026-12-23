@@ -47,8 +47,7 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
-import { getUserDashboardData, verifyUser, submitNewEntry, submitStep, updateEntry, getEntryIdReport } from "../lib/api";
-import type { EntryIdReport } from "../lib/api";
+import { getUserDashboardData, verifyUser, submitNewEntry, submitStep, updateEntry } from "../lib/api";
 import {
   formatDate,
   formatDateOnly,
@@ -63,13 +62,13 @@ import EnquiryForm from "../components/EnquiryForm";
 import StepWorkflow from "../components/StepWorkflow";
 import FormSubmissionsModule from "../components/FormSubmissionsModule";
 import EnquiryIdLabel from "../components/EnquiryIdLabel";
-import { getEnquiryId, getEntryRef, withCanonicalEntryId } from "../lib/enquiryId";
+import { getEnquiryIdDisplay, getEntryRef, getEntryWriteKey } from "../lib/enquiryId";
 import { canEditEnquiryForm, getOverallStepStatus, getStepPartSummary, isPartialStep, isStepUnlocked } from "../lib/partialSubmission";
 import {
   STEP_TITLES,
   formatSubmittedOn,
   getDispatchDetails,
-  getGatePassNo,
+  getEntryGatePasses,
   getPurchaseOrderDetails,
 } from "../lib/workflow";
 import {
@@ -133,12 +132,8 @@ function UserDashboardContent() {
   const [refreshing, setRefreshing] = useState(false);
   const [lastSync, setLastSync] = useState<Date | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  /**
-   * The Entry_ID report is a second full sheet snapshot. Resolving it once per
-   * page session (instead of on every poll) removes a duplicate payload from the
-   * refresh cycle.
-   */
-  const entryIdReportRef = useRef<EntryIdReport | null>(null);
+  const todayColumnRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   const showToast = (message: string, type: "success" | "error") => {
     setToast({ message, type });
@@ -150,79 +145,7 @@ function UserDashboardContent() {
     try {
       const result = await getUserDashboardData(email);
       if (result.success) {
-        // Every entry gets its Entry_ID written under the canonical key before
-        // it is stored. The user page reads `entry.Entry_ID` in the cards, the
-        // detail modal and the search box, so a header variant coming from the
-        // sheet ("Entry ID", "entry_id") would otherwise render no label.
-        const rawEntries = (result.entries || []) as Record<string, unknown>[];
-        let list = rawEntries.map(withCanonicalEntryId);
-
-        // FALLBACK — if a row still has no id (for example the deployed script
-        // is an older build), take it from the read-only report, which reads the
-        // Entry_ID column by its position. Matched on Serial_No so no row can
-        // receive another row's id.
-        if (list.some((e) => getEnquiryId(e) === "")) {
-          try {
-            if (!entryIdReportRef.current) {
-              entryIdReportRef.current = await getEntryIdReport(email);
-            }
-            const report = entryIdReportRef.current;
-            const reportRows = report.success ? report.rows ?? [] : [];
-            if (reportRows.length > 0) {
-              // Three indexes, strongest first: exact sheet row, then serial
-              // number, then company + submission timestamp. A row can only
-              // receive an id from a row it actually matches.
-              const byRow = new Map<string, string>();
-              const bySerial = new Map<string, string>();
-              const byCompanyStamp = new Map<string, string>();
-              const companyCount = new Map<string, number>();
-
-              reportRows.forEach((r) => {
-                if (!r.entryId) return;
-                byRow.set(String(r.row), r.entryId);
-
-                const serial = String(r.serialNo ?? "").trim();
-                if (serial) bySerial.set(serial, r.entryId);
-
-                const company = String(r.companyName ?? "").trim().toLowerCase();
-                if (company) {
-                  byCompanyStamp.set(`${company}||${String(r.timestamp ?? "").trim()}`, r.entryId);
-                  companyCount.set(company, (companyCount.get(company) ?? 0) + 1);
-                }
-              });
-
-              list = list.map((entry) => {
-                if (getEnquiryId(entry) !== "") return entry;
-
-                const rowKey = String(entry.Sheet_Row ?? "").trim();
-                const serial = String(entry.Serial_No ?? "").trim();
-                const company = String(entry.Company_Name ?? "").trim().toLowerCase();
-                const stamp = String(entry.Timestamp ?? "").trim();
-
-                let id =
-                  byRow.get(rowKey) ||
-                  bySerial.get(serial) ||
-                  byCompanyStamp.get(`${company}||${stamp}`);
-
-                // last resort: only when the company appears exactly once
-                if (!id && company && companyCount.get(company) === 1) {
-                  id = reportRows.find(
-                    (r) => String(r.companyName ?? "").trim().toLowerCase() === company
-                  )?.entryId;
-                }
-
-                return id ? { ...entry, Entry_ID: id, entryId: id } : entry;
-              });
-            }
-          } catch {
-            /* the fallback is best-effort; the report is what explains a gap */
-          }
-        }
-
-        setDashboardData({
-          ...(result as unknown as Record<string, unknown>),
-          entries: list,
-        });
+        setDashboardData(result as unknown as Record<string, unknown>);
         setLastSync(new Date());
       } else if (result.message) {
         setError(result.message);
@@ -257,37 +180,39 @@ function UserDashboardContent() {
     init();
   }, [email, loadData]);
 
-  // Polling is deliberately slow and conditional: every response carries the
-  // whole sheet snapshot, and origin transfer is billed per byte. A background
-  // tab polls nothing; a visible tab revalidates with an ETag so unchanged data
-  // answers 304 and moves no payload.
+  // Faster polling + refresh on focus so manual sheet edits appear quickly
   useEffect(() => {
     if (!verified) return;
+    const interval = setInterval(loadData, 15000);
 
-    const POLL_MS = 60000;
-    let lastRun = Date.now();
-
-    const poll = () => {
-      if (document.hidden) return;
-      lastRun = Date.now();
-      void loadData();
-    };
-
-    const interval = setInterval(poll, POLL_MS);
-
+    const onFocus = () => loadData();
     const onVisible = () => {
-      if (document.visibilityState !== "visible") return;
-      if (Date.now() - lastRun < POLL_MS) return;
-      poll();
+      if (document.visibilityState === "visible") loadData();
     };
+    window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisible);
 
     return () => {
       clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [verified, loadData]);
 
+  useEffect(() => {
+    if (!dashboardData || currentSection !== "pending") return;
+    const timeout = setTimeout(() => {
+      if (todayColumnRef.current && scrollContainerRef.current) {
+        const container = scrollContainerRef.current;
+        const todayEl = todayColumnRef.current;
+        container.scrollTo({ left: todayEl.offsetLeft - container.offsetLeft - 16, behavior: "smooth" });
+      }
+    }, 300);
+    return () => clearTimeout(timeout);
+  }, [dashboardData, currentSection]);
+
+  // The persisted theme is read during the initial render, so this effect only
+  // mirrors the theme onto the document class and never writes state.
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
   }, [darkMode]);
@@ -331,10 +256,11 @@ function UserDashboardContent() {
         showToast("This process has been stopped", "error");
         return;
       }
-      // The sheet is written back by Entry_ID only, so the internal reference
-      // can never be sent to the backend.
-      const sheetEntryId = getEnquiryId(entry) || entryId;
-      if (!getEnquiryId(entry)) {
+      // The sheet is written back by Entry_ID only. The write key is whatever
+      // the Entry_ID cell holds, so a real id is never rejected here; only a
+      // genuinely empty cell blocks the submission.
+      const sheetEntryId = getEntryWriteKey(entry);
+      if (!sheetEntryId) {
         showToast("This entry has no Entry ID in the sheet yet, so the step cannot be submitted.", "error");
         return;
       }
@@ -351,7 +277,7 @@ function UserDashboardContent() {
   const openEditForm = useCallback(
     (entry: Record<string, unknown>) => {
       // Only the real sheet ID can be saved back, so a blank cell blocks editing.
-      const entryId = getEnquiryId(entry);
+      const entryId = getEntryWriteKey(entry);
       if (!entryId) {
         showToast("This entry has no Entry ID in the sheet, so it cannot be edited yet.", "error");
         return;
@@ -414,13 +340,10 @@ function UserDashboardContent() {
         setShowEditForm(null);
         await loadData();
       } else {
-        // Keep the modal open so the edit is not lost, and show the real reason
-        // the server returned instead of a generic failure.
-        showToast(result.message || "The entry could not be updated.", "error");
+        showToast(result.message || "Error", "error");
       }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      showToast(message || "Connection error", "error");
+    } catch {
+      showToast("Connection error", "error");
     }
   };
 
@@ -520,13 +443,7 @@ function UserDashboardContent() {
           });
         });
 
-        // CHANGE 12 — a card only exists for quantity that was actually released
-        // to this step. Steps 8/9/10 can submit only what the previous step
-        // finished, so while Step 7 Part 2 is still pending, Step 8 has nothing
-        // to work on and must not show a card that cannot be submitted.
-        // The shown quantity is what is really still receivable right now
-        // (maxSubmittable), never the whole form quantity.
-        if (summary.pendingPart && summary.maxSubmittable > 0) {
+        if (summary.pendingPart) {
           pendingTasks.push({
             entry,
             entryRef,
@@ -537,7 +454,7 @@ function UserDashboardContent() {
             actualDate: null,
             canSubmit: mayEdit && summary.isActionable,
             statusText: summary.parts.length > 0 ? "Partially Submitted" : "Pending",
-            pendingQty: summary.maxSubmittable,
+            pendingQty: summary.pendingPart?.remainingQuantity ?? summary.remainingQuantity,
             totalQty: summary.totalQuantity,
           });
         }
@@ -781,7 +698,7 @@ function UserDashboardContent() {
                   </div>
                 ) : (
                      <div className="scroll-top-wrapper">
-                      <div className="scroll-top-content flex gap-4 overflow-x-auto pt-2 pb-4">
+                      <div ref={scrollContainerRef} className="scroll-top-content flex gap-4 overflow-x-auto pt-2 pb-4">
                         {sortedDateKeys.map((dateKey) => {
                         const tasks = pendingByDate[dateKey];
                         const dateObj = dateKey !== "No Date" ? parseDateString(dateKey) : null;
@@ -791,6 +708,7 @@ function UserDashboardContent() {
                         return (
                           <div
                             key={dateKey}
+                            ref={isTodayDate ? todayColumnRef : undefined}
                             className={cn("min-w-[320px] max-w-[380px] flex-1 rounded-xl overflow-hidden", isTodayDate && "shadow-lg")}
                             style={{ border: isTodayDate ? "1.5px solid #f59e0b" : "1px solid var(--border)", background: "var(--surface)" }}
                           >
@@ -843,7 +761,7 @@ function UserDashboardContent() {
                                             rendered when that cell is empty, so no
                                             dangling "·" and no invented ID. */}
                                         <div className="flex items-center gap-1.5 mb-1">
-                                          <EnquiryIdLabel entry={task.entry} size="sm" showMissing />
+                                          <EnquiryIdLabel entry={task.entry} size="sm" fallback="No Entry ID" />
                                           <h4 className="text-[13px] font-semibold truncate" style={{ color: "var(--text)" }}>
                                             {String(task.entry.Company_Name || "")}
                                           </h4>
@@ -941,7 +859,7 @@ function UserDashboardContent() {
                               {/* ENQUIRY ID — same plate as the pending cards,
                                   straight from the sheet's Entry_ID column. */}
                               <div className="flex items-center gap-1.5 mt-0.5">
-                                <EnquiryIdLabel entry={group.entry} size="sm" showMissing />
+                                <EnquiryIdLabel entry={group.entry} size="sm" />
                                 <span className="text-[10px] truncate" style={{ color: "var(--text-muted)" }}>
                                   {String(group.entry.Name_of_Enquirer || "")}
                                 </span>
@@ -1050,11 +968,7 @@ function UserDashboardContent() {
         <div className="fixed inset-0 z-[1000] flex items-center justify-center p-5" style={{ background: "rgba(0,0,0,0.5)", backdropFilter: "blur(4px)" }} onClick={(e) => { if (e.target === e.currentTarget) setShowEditForm(null); }}>
           <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-xl p-6 shadow-2xl" style={{ background: "var(--surface)" }}>
             <h2 className="text-base font-bold pb-3.5 mb-4" style={{ color: "var(--text)", borderBottom: "1px solid var(--border)" }}>Edit Entry</h2>
-            {/* The key remounts the form for the chosen entry, so the fields
-                always start from that entry's current values instead of
-                whatever was typed during an earlier edit. */}
             <EnquiryForm
-              key={showEditForm.entryId}
               salesPersons={salesPersons}
               companies={companies}
               initialData={showEditForm.entry}
@@ -1209,9 +1123,11 @@ function TaskDetailModal({
   // different entry than the card the user tapped.
   if (!entry) return <p className="text-xs" style={{ color: "var(--text-muted)" }}>Entry not found</p>;
 
-  // Actions that write back to the sheet need the real Entry_ID, never the
-  // internal reference.
-  const entryId = getEnquiryId(entry) || entryRef;
+  // Actions that write back to the sheet need the Entry_ID the sheet holds.
+  // Display prefers the same id, then the raw cell, so a renamed header or a
+  // bad cell is shown as it is instead of a silent "Not set".
+  const entryId = getEntryWriteKey(entry);
+  const entryIdDisplay = getEnquiryIdDisplay(entry);
 
   const isSubmitter = String(entry.Submitted_By || "").toLowerCase() === email.toLowerCase();
   const isStopped = sheetBool(entry.Is_Stopped);
@@ -1227,7 +1143,7 @@ function TaskDetailModal({
 
   const po = getPurchaseOrderDetails(entry);
   const dispatch = getDispatchDetails(entry);
-  const gatePassNo = getGatePassNo(entry);
+  const gatePasses = getEntryGatePasses(entry);
 
   const cleanAttachmentUrl = (raw: string) => {
     const match = String(raw || "").match(/https?:\/\/(res\.cloudinary\.com|drive\.google\.com)[^\s[\],]+/);
@@ -1272,7 +1188,10 @@ function TaskDetailModal({
 
       {/* PRIMARY INFORMATION */}
       <div className="space-y-0.5 mb-5 p-4 rounded-lg" style={{ background: "var(--surface-2)", border: "1px solid var(--border)" }}>
-        <InfoRow label="Entry ID" value={getEnquiryId(entry)} />
+        <InfoRow
+          label="Entry ID"
+          value={entryIdDisplay.value || "This row has a blank Entry_ID cell"}
+        />
         <InfoRow label="Submitted on" value={formatSubmittedOn(entry.Timestamp)} />
         <InfoRow label="Submitted By" value={String(entry.Submitted_By || "")} />
         <InfoRow label="Location" value={String(entry.Location || "")} />
@@ -1295,7 +1214,20 @@ function TaskDetailModal({
         <InfoRow label="Sales Person" value={String(entry.Sales_Person_Accountable || "")} />
         <InfoRow label="Sales Close Date" value={formatSheetDateOnly(entry.Sales_Close_Date)} />
         <InfoRow label="Type of Enquiry" value={String(entry.Type_of_Enquiry || "")} />
-        <InfoRow label="Gate Pass No" value={gatePassNo} />
+        {gatePasses.length > 0 && (
+          <div className="flex items-start gap-2.5 py-1.5">
+            <span className="text-[11px] font-semibold shrink-0" style={{ color: "var(--text-muted)", width: "118px" }}>
+              Gate Pass No
+            </span>
+            <div className="flex-1 min-w-0 space-y-0.5">
+              {gatePasses.map((gp, gi) => (
+                <div key={gi} className="text-xs font-mono" style={{ color: "var(--text)" }}>
+                  {gp.label}: {gp.gatePassNo}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         <InfoRow label="Remark" value={String(entry.Remark || "")} />
       </div>
 
@@ -1442,6 +1374,9 @@ function TaskDetailModal({
                           </span>
                           {part.reference && (
                             <span className="text-[9px] font-bold whitespace-nowrap" style={{ color: "var(--primary)" }}>Ref# {part.reference}</span>
+                          )}
+                          {part.gatePassNo && (
+                            <span className="text-[9px] font-bold font-mono whitespace-nowrap" style={{ color: "#7c3aed" }}>GP {part.gatePassNo}</span>
                           )}
                           <span
                             className="text-[9px] font-bold px-1.5 py-0.5 rounded whitespace-nowrap"
