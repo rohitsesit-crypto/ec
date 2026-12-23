@@ -8,6 +8,17 @@
 //        100 total, 40 submitted  ->  "Partially Submitted"  (Part 2 stays Pending)
 //        100 total, 100 submitted ->  "Completed"
 //
+// ONE-TO-ONE PART CHAIN (Steps 8, 9 and 10)
+//   Part N of a step is released ONLY by Part N of the previous step:
+//        Step 7 Part 1 (40) -> Step 8 Part 1 (40) -> Step 9 Part 1 (40) -> Step 10 Part 1 (40)
+//        Step 7 Part 2 (60) -> Step 8 Part 2 (60) -> Step 9 Part 2 (60) -> Step 10 Part 2 (60)
+//   Step 8 Part 1 therefore never mixes in the quantity or details of
+//   Step 7 Part 2, and Step 8 Part 2 only appears once Step 7 Part 2 exists.
+//
+// GATE PASS
+//   A new gate pass number is issued for EVERY part of Steps 7, 8, 9 and 10
+//   when that part is submitted. Step 5 no longer generates a gate pass.
+//
 // CHANGE 6  (NEW — fixes "sheet is on Step 9 but UI still shows Step 8 Pending")
 //   1) The sheet status is now TRUSTED. If the backend already wrote
 //      Step_8_Status = "Completed", the UI can never downgrade it back to
@@ -48,6 +59,16 @@ export interface StepPartItem {
   attachment?: string;
 }
 
+export interface StepPartDispatch {
+  mode: string;
+  name: string;
+  mobNo: string;
+  invoiceChallanNo: string;
+  gatePassNo: string;
+  lrNo: string;
+  status: string;
+}
+
 export interface StepPart {
   stepNumber: number;
   partNumber: number;
@@ -60,6 +81,10 @@ export interface StepPart {
   reference: string;
   attachment: string;
   remark: string;
+  /** Gate pass number issued when THIS part was submitted (Steps 7..10). */
+  gatePassNo: string;
+  /** Step 8 dispatch details captured for THIS part (null on other steps). */
+  dispatch: StepPartDispatch | null;
   items: StepPartItem[];
 }
 
@@ -218,6 +243,21 @@ function normalizePartItems(raw: unknown): StepPartItem[] {
   }));
 }
 
+function normalizePartDispatch(raw: unknown): StepPartDispatch | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const dispatch: StepPartDispatch = {
+    mode: toText(obj.mode),
+    name: toText(obj.name),
+    mobNo: toText(obj.mobNo),
+    invoiceChallanNo: toText(obj.invoiceChallanNo),
+    gatePassNo: toText(obj.gatePassNo),
+    lrNo: toText(obj.lrNo),
+    status: toText(obj.status),
+  };
+  return Object.values(dispatch).some((value) => !!value) ? dispatch : null;
+}
+
 /** Legacy Step 7 batches (Step_7_Invoices_JSON) converted into parts */
 function getLegacyStep7Parts(entry: EntryRecord, total: number): StepPart[] {
   const batches = parseArray(entry?.Step_7_Invoices_JSON);
@@ -239,6 +279,8 @@ function getLegacyStep7Parts(entry: EntryRecord, total: number): StepPart[] {
       reference: toText(batch.invoiceNo),
       attachment: withFile ? toText(withFile.attachment) : '',
       remark: toText(batch.remark),
+      gatePassNo: toText(batch.gatePassNo),
+      dispatch: null,
       items,
     };
   });
@@ -267,6 +309,8 @@ export function getStepParts(entry: EntryRecord, stepNum: number): StepPart[] {
       reference: toText(part.reference),
       attachment: toText(part.attachment),
       remark: toText(part.remark),
+      gatePassNo: toText(part.gatePassNo),
+      dispatch: normalizePartDispatch(part.dispatch),
       items,
     };
   });
@@ -302,6 +346,27 @@ export function getSubmittedQuantity(entry: EntryRecord, stepNum: number): numbe
   return 0;
 }
 
+/**
+ * Quantity submitted per item name, counting only parts up to `upToPart`.
+ * Used by the one-to-one part chain: Step N Part K is fed only by the first K
+ * parts of Step N-1, so earlier parts are never merged into a later one.
+ */
+export function getSubmittedItemMapUpTo(
+  entry: EntryRecord,
+  stepNum: number,
+  upToPart: number
+): Record<string, number> {
+  const map: Record<string, number> = {};
+  getStepParts(entry, stepNum).forEach((part) => {
+    if (part.partNumber > upToPart) return;
+    part.items.forEach((item) => {
+      if (!item.itemName) return;
+      map[item.itemName] = (map[item.itemName] || 0) + item.quantity;
+    });
+  });
+  return map;
+}
+
 /** Quantity still pending for a step */
 export function getRemainingQuantity(entry: EntryRecord, stepNum: number): number {
   return Math.max(0, getStepTotalQuantity(entry) - getSubmittedQuantity(entry, stepNum));
@@ -316,36 +381,67 @@ export function isStepFullySubmitted(entry: EntryRecord, stepNum: number): boole
 }
 
 /**
- * Quantity per item that the PREVIOUS step released to this step.
+ * Quantity per item that the PREVIOUS step released to THIS step.
+ *
+ * Parts are matched ONE TO ONE: Step 8 Part 2 is released only by Step 7
+ * Part 2, Step 9 Part 1 by Step 8 Part 1, and so on. Without `upToPart` the
+ * release is cumulative (all recorded parts of the previous step).
+ *
  * Step 7 has no previous quantity step, so it uses the requirement quantity.
- * CHANGE 6 — if the previous step is already "Completed" in the sheet but has no
- * part records (legacy data), it is treated as having released everything.
+ * A previous step that is Completed in the sheet without part records
+ * (legacy data) is treated as having released everything as Part 1.
  */
-export function getReleasedItemMap(entry: EntryRecord, stepNum: number): Record<string, number> {
+export function getReleasedItemMap(
+  entry: EntryRecord,
+  stepNum: number,
+  upToPart?: number
+): Record<string, number> {
   const requirements = getRequirements(entry);
-
-  if (!isQuantityInherited(stepNum)) {
+  const fullMap = (): Record<string, number> => {
     const map: Record<string, number> = {};
     requirements.forEach((r) => { map[r.itemName] = r.quantity; });
     return map;
-  }
+  };
+
+  if (!isQuantityInherited(stepNum)) return fullMap();
 
   const prevStep = Number(stepNum) - 1;
-  const prevMap = getSubmittedItemMap(entry, prevStep);
-  const prevTotal = Object.keys(prevMap).reduce((sum, k) => sum + (prevMap[k] || 0), 0);
+  const prevParts = getStepParts(entry, prevStep);
+  const limit = upToPart === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, upToPart);
 
-  if (prevTotal <= 0 && isStepCompletedInSheet(entry, prevStep)) {
-    const fallback: Record<string, number> = {};
-    requirements.forEach((r) => { fallback[r.itemName] = r.quantity; });
-    return fallback;
+  if (prevParts.length === 0) {
+    if (limit > 0 && isStepCompletedInSheet(entry, prevStep)) return fullMap();
+    return {};
   }
-  return prevMap;
+
+  const map: Record<string, number> = {};
+  prevParts.forEach((part) => {
+    if (part.partNumber > limit) return;
+    part.items.forEach((item) => {
+      if (!item.itemName) return;
+      map[item.itemName] = (map[item.itemName] || 0) + item.quantity;
+    });
+  });
+  return map;
 }
 
 /** Total quantity released to this step by the previous step */
-export function getStepReleasedQuantity(entry: EntryRecord, stepNum: number): number {
-  const map = getReleasedItemMap(entry, stepNum);
+export function getStepReleasedQuantity(
+  entry: EntryRecord,
+  stepNum: number,
+  upToPart?: number
+): number {
+  const map = getReleasedItemMap(entry, stepNum, upToPart);
   return Object.keys(map).reduce((sum, key) => sum + (map[key] || 0), 0);
+}
+
+/** How many parts the previous step has released to this step */
+export function getReleasedPartCount(entry: EntryRecord, stepNum: number): number {
+  if (!isQuantityInherited(stepNum)) return Number.MAX_SAFE_INTEGER;
+  const prevStep = Number(stepNum) - 1;
+  const prevParts = getStepParts(entry, prevStep);
+  if (prevParts.length > 0) return prevParts.length;
+  return isStepCompletedInSheet(entry, prevStep) ? 1 : 0;
 }
 
 /**
@@ -354,26 +450,33 @@ export function getStepReleasedQuantity(entry: EntryRecord, stepNum: number): nu
  * which is exactly what allows "Step 7 Part 2" and "Step 8 Part 1" to be
  * submittable at the same time.
  */
-export function getStepItemProgress(entry: EntryRecord, stepNum: number): StepItemProgress[] {
+export function getStepItemProgress(
+  entry: EntryRecord,
+  stepNum: number,
+  partNumber?: number
+): StepItemProgress[] {
   const requirements = getRequirements(entry);
-  const submitted = getSubmittedItemMap(entry, stepNum);
+  const parts = getStepParts(entry, stepNum);
+  const targetPart = partNumber === undefined ? parts.length + 1 : partNumber;
+  const doneBefore = isQuantityInherited(stepNum)
+    ? getSubmittedItemMapUpTo(entry, stepNum, targetPart - 1)
+    : getSubmittedItemMap(entry, stepNum);
   const completedInSheet = isStepCompletedInSheet(entry, stepNum);
   const inherited = isQuantityInherited(stepNum);
-  const released = inherited ? getReleasedItemMap(entry, stepNum) : null;
+  const released = inherited ? getReleasedItemMap(entry, stepNum, targetPart) : null;
 
   return requirements.map((req) => {
-    let done = submitted[req.itemName] || 0;
+    let done = doneBefore[req.itemName] || 0;
     // legacy completed row without part records -> treat as fully done
     if (done === 0 && completedInSheet) done = req.quantity;
 
     const remaining = Math.max(0, req.quantity - done);
-    // CHANGE 9 — STEP CHAIN RULE (as confirmed by the user)
-    // A quantity step can only submit what the PREVIOUS step already finished:
+    // One-to-one part chain:
     //      Step 7 Part 1 done (50)  ->  Step 8 Part 1 active for 50
     //      Step 8 Part 1 done (50)  ->  Step 9 Part 1 active for 50
     //      Step 9 Part 1 done (50)  ->  Step 10 Part 1 active for 50
-    // Step 8 Part 2 therefore waits until Step 7 Part 2 is submitted.
-    // Step 7 itself is never gated, it always works on the form quantity.
+    // Step 8 Part 2 waits until Step 7 Part 2 is submitted, so Step 7 Part 2
+    // details are never mixed into Step 8 Part 1.
     const availableFromPrevious = released
       ? Math.max(0, (released[req.itemName] || 0) - done)
       : remaining;
@@ -391,9 +494,16 @@ export function getStepItemProgress(entry: EntryRecord, stepNum: number): StepIt
 }
 
 /** Quantity that can be submitted right now for the whole step */
-export function getStepMaxSubmittable(entry: EntryRecord, stepNum: number): number {
+export function getStepMaxSubmittable(
+  entry: EntryRecord,
+  stepNum: number,
+  partNumber?: number
+): number {
   if (isStepCompletedInSheet(entry, stepNum)) return 0;
-  return getStepItemProgress(entry, stepNum).reduce((sum, item) => sum + item.maxSubmittable, 0);
+  return getStepItemProgress(entry, stepNum, partNumber).reduce(
+    (sum, item) => sum + item.maxSubmittable,
+    0
+  );
 }
 
 /** The derived pending part representing the remaining quantity */
@@ -405,27 +515,28 @@ export function getPendingPart(entry: EntryRecord, stepNum: number): StepPart | 
   const remaining = getRemainingQuantity(entry, stepNum);
   if (remaining <= 0) return null;
 
-  // CHANGE 12 — a pending part only exists when this step can actually submit
-  // something right now. Steps 8/9/10 may only use what the previous step
-  // finished, so while Step 7 Part 2 is still pending Step 8 has no work and
-  // must not surface a phantom "Step 8 Part 2" (in Pending Tasks or History).
-  if (getStepMaxSubmittable(entry, stepNum) <= 0) return null;
-
   const parts = getStepParts(entry, stepNum);
-  const submittedMap = getSubmittedItemMap(entry, stepNum);
-  const items: StepPartItem[] = getRequirements(entry)
-    .map((req) => ({
-      itemName: req.itemName,
-      quantity: Math.max(0, req.quantity - (submittedMap[req.itemName] || 0)),
-      totalQuantity: req.quantity,
+  const targetPart = parts.length + 1;
+  const inherited = isQuantityInherited(stepNum);
+  // For steps 8/9/10 the pending part holds only what the matching part of the
+  // previous step released, not the whole remaining form quantity.
+  const progress = getStepItemProgress(entry, stepNum, targetPart);
+  const items: StepPartItem[] = progress
+    .map((item) => ({
+      itemName: item.itemName,
+      quantity: item.maxSubmittable,
+      totalQuantity: item.totalQuantity,
     }))
     .filter((item) => item.quantity > 0);
+  const releasedNow = items.reduce((sum, item) => sum + item.quantity, 0);
+
+  if (inherited && releasedNow <= 0) return null;
 
   return {
     stepNumber: Number(stepNum),
-    partNumber: parts.length + 1,
+    partNumber: targetPart,
     submittedQuantity: 0,
-    remainingQuantity: remaining,
+    remainingQuantity: inherited ? releasedNow : remaining,
     totalQuantity: total,
     status: 'Pending',
     submittedAt: '',
@@ -433,6 +544,8 @@ export function getPendingPart(entry: EntryRecord, stepNum: number): StepPart | 
     reference: '',
     attachment: '',
     remark: '',
+    gatePassNo: '',
+    dispatch: null,
     items,
   };
 }
@@ -522,12 +635,18 @@ export interface ItemAttachmentGroup {
   unit: string;
   totalQuantity: number;
   submittedQuantity: number;
-  files: { partNumber: number; quantity: number; reference: string; attachment: string; submittedAt: string }[];
+  files: { partNumber: number; quantity: number; reference: string; attachment: string; submittedAt: string; gatePassNo: string }[];
 }
 
-export function getItemAttachmentGroups(entry: EntryRecord, sourceStep: number = 7): ItemAttachmentGroup[] {
+export function getItemAttachmentGroups(
+  entry: EntryRecord,
+  sourceStep: number = 7,
+  partNumber?: number
+): ItemAttachmentGroup[] {
   const requirements = getRequirements(entry);
-  const parts = getStepParts(entry, sourceStep);
+  const parts = getStepParts(entry, sourceStep).filter(
+    (part) => partNumber === undefined || part.partNumber === partNumber
+  );
 
   return requirements.map((req) => {
     const files: ItemAttachmentGroup['files'] = [];
@@ -544,6 +663,7 @@ export function getItemAttachmentGroups(entry: EntryRecord, sourceStep: number =
           reference: part.reference,
           attachment: file,
           submittedAt: part.submittedAt,
+          gatePassNo: part.gatePassNo,
         });
       });
     });
@@ -691,6 +811,10 @@ export interface HistoryRow {
   reference: string;
   attachment: string;
   remark: string;
+  /** Gate pass issued for this part (Steps 7..10) */
+  gatePassNo: string;
+  /** Step 8 dispatch details captured for this part */
+  dispatch: StepPartDispatch | null;
   isPartial: boolean;
 }
 
@@ -724,6 +848,8 @@ export function getEntryHistoryRows(entry: EntryRecord, steps?: number[]): Histo
             reference: '',
             attachment: toText(entry?.[`Step_${stepNum}_Attachment`]),
             remark: toText(entry?.[`Step_${stepNum}_Remark`]),
+            gatePassNo: toText(entry?.Gate_Pass_No),
+            dispatch: null,
             isPartial: true,
           });
           return;
@@ -744,6 +870,8 @@ export function getEntryHistoryRows(entry: EntryRecord, steps?: number[]): Histo
             reference: part.reference,
             attachment: part.attachment,
             remark: part.remark,
+            gatePassNo: part.gatePassNo,
+            dispatch: part.dispatch,
             isPartial: true,
           });
         });
@@ -764,6 +892,8 @@ export function getEntryHistoryRows(entry: EntryRecord, steps?: number[]): Histo
         reference: toText(entry?.[`Step_${stepNum}_Condition_Answer`]),
         attachment: toText(entry?.[`Step_${stepNum}_Attachment`]),
         remark: toText(entry?.[`Step_${stepNum}_Remark`]),
+        gatePassNo: '',
+        dispatch: null,
         isPartial: false,
       });
     });
